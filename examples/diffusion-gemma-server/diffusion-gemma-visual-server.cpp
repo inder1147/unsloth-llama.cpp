@@ -121,6 +121,12 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all(); // load dynamic backends so NGL can offload to GPU
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = atoi(getenv("NGL") ? getenv("NGL") : "0");
+    // On some ROCm UMA systems (for example Strix Halo / gfx1151), mmap-backed
+    // tensor uploads for large BF16 GGUFs can be much slower than the chunked
+    // non-mmap load path. Keep mmap as the default, but expose an opt-in escape
+    // hatch for the visual server.
+    mparams.use_mmap = !((getenv("DG_NO_MMAP") && atoi(getenv("DG_NO_MMAP"))) ||
+                         (getenv("NO_MMAP")    && atoi(getenv("NO_MMAP"))));
     llama_model * model = llama_model_load_from_file(argv[1], mparams);
     if (!model) { fprintf(stderr, "failed to load model\n"); return 1; }
     if (!llama_model_is_diffusion(model)) { fprintf(stderr, "not a diffusion model\n"); return 1; }
@@ -159,11 +165,19 @@ int main(int argc, char ** argv) {
     const bool one_gpu = (gpu_devs <= 1);
 
     const bool fa_on = getenv("FA") && atoi(getenv("FA"));
+    const int ubatch_env = atoi(getenv("DG_UBATCH") ? getenv("DG_UBATCH") : "8192");
     auto make_cparams = [&](int n) {
         llama_context_params c = llama_context_default_params();
         c.n_ctx   = (uint32_t) n;
-        c.n_batch = (uint32_t) n;
-        c.n_ubatch = (uint32_t) n;   // non-causal: the whole [prompt | canvas] must fit one ubatch
+        // Keep the addressable context (MAXTOK / n_ctx) independent from the
+        // graph-reserve working set. The old n_batch=n_ubatch=n_ctx path makes
+        // long contexts reserve enormous compute buffers up front (for example
+        // ~307 GiB at MAXTOK=262144 on ROCm). DiffusionGemma denoises a small
+        // canvas per block, so bound the per-ubatch graph and allow overrides.
+        const uint32_t ubatch = (uint32_t) std::max<int64_t>(
+            canvas_length, std::min<int64_t>(n, std::max(1, ubatch_env)));
+        c.n_batch = ubatch;
+        c.n_ubatch = ubatch;
         c.no_perf = true;
         c.flash_attn_type = fa_on ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
         return c;
@@ -275,11 +289,11 @@ int main(int argc, char ** argv) {
 
     std::vector<llama_token> output_tokens(MAXTOK);
 
-    fprintf(stderr, "diffusion-gemma-visual-server ready (n_vocab=%d, canvas=%d, MAXTOK=%d, NGL=%d, "
-            "gpu_sampling=%s sample_reduce=%s kv_cache=%s)\n",
-            n_vocab, (int) canvas_length, MAXTOK, mparams.n_gpu_layers,
-            base.gpu_sampling ? "on" : "off", base.gpu_sample_reduce ? "on" : "off",
-            base.kv_cache ? "on" : "off");
+    fprintf(stderr, "diffusion-gemma-visual-server ready (n_vocab=%d, canvas=%d, MAXTOK=%d, "
+            "UBATCH=%d, NGL=%d, gpu_sampling=%s sample_reduce=%s kv_cache=%s)\n",
+            n_vocab, (int) canvas_length, MAXTOK, (int) make_cparams(MAXTOK).n_ubatch,
+            mparams.n_gpu_layers, base.gpu_sampling ? "on" : "off",
+            base.gpu_sample_reduce ? "on" : "off", base.kv_cache ? "on" : "off");
     printf("READY %d %d\n", n_vocab, MAXTOK); fflush(stdout);
 
     char line[4096];
